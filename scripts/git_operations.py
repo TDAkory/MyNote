@@ -1,4 +1,5 @@
 import argparse
+import copy
 import json
 import os
 import re
@@ -72,6 +73,7 @@ IGNORED_TEXT_CANDIDATE_NAMES = {SCAN_LOG_NAME, '.DS_Store'}
 SECURITY_RULES = []
 SECURITY_ALLOWLIST = []
 SECURITY_CONFIG_PATH = None
+SECURITY_BASELINE_CONFIG_PATH = None
 
 
 @dataclass
@@ -90,6 +92,7 @@ class SecurityRule:
     severity: str
     pattern: re.Pattern
     message: str
+    scope: str = 'content'  # content: 逐行匹配文件内容；filename: 匹配文件路径
 
 
 @dataclass
@@ -118,7 +121,7 @@ def shutil_which(command):
 
 
 def default_security_config():
-    """Default config only contains generic patterns; private keywords live in .git/info config."""
+    """Default config only contains generic patterns; private keywords live in .git/info overlay."""
     return {
         'literal_rules': [],
         'regex_rules': [
@@ -131,6 +134,14 @@ def default_security_config():
                 ],
             },
             {
+                'name': 'url-embedded-credential',
+                'severity': 'HIGH',
+                'message': 'URL 中内嵌了用户名/密码或 token，请删除 userinfo 或改用占位符。',
+                'patterns': [
+                    r'[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@"\'`<>]+:[^/\s@"\'`<>]+@[A-Za-z0-9.-]+',
+                ],
+            },
+            {
                 'name': 'bearer-token',
                 'severity': 'HIGH',
                 'message': '疑似 Bearer/JWT 访问令牌，请删除。',
@@ -139,10 +150,44 @@ def default_security_config():
                 ],
             },
             {
+                'name': 'standalone-jwt',
+                'severity': 'HIGH',
+                'message': '疑似 JWT 令牌（三段式 eyJ...），即使没有 Bearer 前缀也应删除。',
+                'patterns': [
+                    r'\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b',
+                ],
+            },
+            {
                 'name': 'github-token',
                 'severity': 'HIGH',
                 'message': '疑似 GitHub 访问令牌，请删除。',
                 'patterns': [r'\bgh[pousr]_[A-Za-z0-9_]{20,}\b'],
+            },
+            {
+                'name': 'known-api-token',
+                'severity': 'HIGH',
+                'message': '疑似常见平台 API token（Slack/Google/GitLab/npm/Stripe/SendGrid/Telegram/OpenAI 等），请删除。',
+                'patterns': [
+                    r'\bxox[baprs]-[0-9A-Za-z-]{10,}\b',
+                    r'\bAIza[0-9A-Za-z_-]{35}\b',
+                    r'\bglpat-[A-Za-z0-9_-]{20}\b',
+                    r'\bnpm_[A-Za-z0-9]{36}\b',
+                    r'\bsk_live_[A-Za-z0-9]{16,}\b',
+                    r'\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b',
+                    r'\b\d{8,10}:[A-Za-z0-9_-]{35}\b',
+                    r'\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b',
+                ],
+            },
+            {
+                'name': 'webhook-secret-url',
+                'severity': 'HIGH',
+                'message': '疑似带签名/token 的 Webhook 地址（Slack/Lark/DingTalk/WeCom 等机器人），请删除或泛化。',
+                'patterns': [
+                    r'https?://hooks\.slack\.com/services/T[A-Z0-9]{6,}/B[A-Z0-9]{6,}/[A-Za-z0-9]{20,}',
+                    r'https?://[^\s"\'<>]*/open-apis/bot/v2/hook/[0-9a-fA-F-]{20,}',
+                    r'https?://oapi\.dingtalk\.com/robot/send\?access_token=[A-Za-z0-9]+',
+                    r'https?://qyapi\.weixin\.qq\.com/cgi-bin/webhook/send\?key=[0-9a-f-]{16,}',
+                ],
             },
             {
                 'name': 'cloud-access-key',
@@ -160,7 +205,17 @@ def default_security_config():
                 'name': 'local-absolute-path',
                 'severity': 'MEDIUM',
                 'message': '疑似本地绝对路径，不应同步到公开仓库；请改成泛化路径。',
-                'patterns': [r'(?<![:\w])/(?:Users|home|opt|var|data|Volumes)/[^\s`)>,;]+'],
+                'patterns': [
+                    r'(?<![:\w])/(?:Users|home|root|opt|var|data|Volumes|private/var|private/etc)/[^\s`)>,;]+',
+                ],
+            },
+            {
+                'name': 'windows-local-path',
+                'severity': 'MEDIUM',
+                'message': '疑似 Windows 用户目录绝对路径（C:\\Users\\...），请改成泛化路径。',
+                'patterns': [
+                    r'\b[A-Za-z]:[\\/]Users[\\/][^\s`"\')>,;]+',
+                ],
             },
             {
                 'name': 'private-ip-address',
@@ -168,6 +223,7 @@ def default_security_config():
                 'message': '疑似私有网段 IP，请删除或泛化。',
                 'patterns': [
                     r'\b(?:10\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)|172\.(?:1[6-9]|2\d|3[0-1])\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)|192\.168\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d))\b',
+                    r'\b(?:fc|fd)[0-9a-fA-F]{2}(?::[0-9a-fA-F]{0,4}){2,7}\b',
                 ],
             },
             {
@@ -175,6 +231,22 @@ def default_security_config():
                 'severity': 'MEDIUM',
                 'message': '疑似邮箱地址，请确认是否为公开资料；非公开邮箱应删除。',
                 'patterns': [r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b'],
+            },
+        ],
+        'filename_rules': [
+            {
+                'name': 'sensitive-key-file',
+                'severity': 'HIGH',
+                'message': '文件名疑似私钥/密钥库/证书材料，不应入库；请移出仓库或替换为公开示例。',
+                'patterns': [
+                    r'(?:^|/)(?:id_(?:rsa|dsa|ecdsa|ed25519)|[^/\s]+\.(?:pem|key|p12|pfx|jks|keystore|ppk))$',
+                ],
+            },
+            {
+                'name': 'dotenv-file',
+                'severity': 'MEDIUM',
+                'message': '疑似 .env 环境变量文件，常含真实凭证，不应入库；请只保留 .env.example 模板。',
+                'patterns': [r'(?:^|/)\.env$'],
             },
         ],
         'allowlist': [
@@ -191,7 +263,59 @@ def default_security_config():
                 'rules': ['credential-assignment'],
                 'match_pattern': r'(?i)(password|passwd|secret|auth[_-]?token|access[_-]?token|refresh[_-]?token|api[_-]?key|access[_-]?key|credential)\s*[:=]\s*(""|\'\'|changeme|example|<[^>]+>|\$\{[A-Z0-9_]+\}?)',
             },
+            {
+                'name': 'documented-token-placeholder',
+                'message': '明显的占位符/示例 token（x 重复、星号、尖括号、example/your 等）不是真实密钥。',
+                'rules': [
+                    'url-embedded-credential',
+                    'standalone-jwt',
+                    'known-api-token',
+                    'webhook-secret-url',
+                ],
+                'match_pattern': r'(?i)(x{6,}|\*{4,}|<[^>]+>|example|placeholder|changeme|your[_-]|dummy|fake|redacted)',
+            },
+            {
+                'name': 'documented-generic-user-home-path',
+                'message': '用户主目录中的占位用户名片段（如 Users/你的用户名、home/username、%USERNAME%）属于泛化示例，不是真实本机路径。',
+                'rules': ['local-absolute-path', 'windows-local-path'],
+                'match_pattern': (
+                    r'(?i)(?:Users|home|root)[\\/]+'
+                    r'(?:你的用户名|用户名|username|user[-_ ]?name|your[-_ ]?name|you|xxx+|<[^>]+>|%USERNAME%|\$\{?(?:USER|USERNAME)\}?)'
+                    r'(?:[\\/]|$)'
+                ),
+            },
+            {
+                'name': 'scanner-internals-rule-definitions',
+                'message': '扫描器自身源码/基线配置中的正则定义与报告解析代码包含模式文本，并非真实凭证赋值。',
+                'rules': ['credential-assignment'],
+                'path_pattern': r'(^|/)scripts/(git_operations\.py|note_security_scan_config\.json)$',
+                # 用字符类书写关键字，避免该模式文本自身被 credential-assignment 命中。
+                'match_pattern': r'access[_-]?token\s*[:=]\s*\[A-Za-z|secret\s*=\s*report\.get\(',
+            },
+            {
+                'name': 'security-test-fixtures',
+                'message': '安全扫描单测文件中包含固定假凭证样例，该文件整体作为测试夹具豁免。',
+                'rules': [],
+                'path_pattern': r'(^|/)test_git_operations_security\.py$',
+                'match_pattern': '.',
+            },
         ],
+    }
+
+
+def default_overlay_config():
+    """.git/info 私有覆盖配置模板：与版本化基线合并，不提交到仓库。"""
+    return {
+        '_comment': (
+            'MyNote 私有安全扫描覆盖配置；加载时与 scripts/note_security_scan_config.json 基线合并。'
+            '可在 literal_rules/regex_rules/filename_rules/allowlist 中追加本机规则，'
+            '或在 disabled_rules 中按规则名关闭基线规则。'
+        ),
+        'literal_rules': [],
+        'regex_rules': [],
+        'filename_rules': [],
+        'allowlist': [],
+        'disabled_rules': [],
     }
 
 
@@ -231,19 +355,19 @@ def base_security_config():
 
 
 def ensure_security_config(config_path):
+    """Create the private overlay template when no config exists at target path."""
     if os.path.exists(config_path):
         return False
-    os.makedirs(os.path.dirname(config_path), exist_ok=True)
+    parent = os.path.dirname(config_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     with open(config_path, 'w', encoding='utf-8') as file:
-        json.dump(base_security_config(), file, ensure_ascii=False, indent=2)
+        json.dump(default_overlay_config(), file, ensure_ascii=False, indent=2)
         file.write('\n')
     return True
 
 
-def load_security_rules_from_config(config_path):
-    with open(config_path, 'r', encoding='utf-8') as file:
-        config = json.load(file)
-
+def rules_from_config_dict(config, source_label='<config>'):
     rules = []
     for rule in config.get('literal_rules', []):
         keywords = [keyword for keyword in rule.get('keywords', []) if keyword]
@@ -272,15 +396,26 @@ def load_security_rules_from_config(config_path):
                 )
             )
 
+    for rule in config.get('filename_rules', []):
+        for pattern_text in rule.get('patterns', []):
+            if not pattern_text:
+                continue
+            rules.append(
+                SecurityRule(
+                    name=rule['name'],
+                    severity=rule.get('severity', 'HIGH'),
+                    pattern=re.compile(pattern_text, re.IGNORECASE),
+                    message=rule.get('message', '命中敏感文件名，请移出仓库或泛化。'),
+                    scope='filename',
+                )
+            )
+
     if not rules:
-        raise ValueError(f'安全扫描配置为空或无有效规则: {config_path}')
+        raise ValueError(f'安全扫描配置为空或无有效规则: {source_label}')
     return rules
 
 
-def load_allowlist_from_config(config_path):
-    with open(config_path, 'r', encoding='utf-8') as file:
-        config = json.load(file)
-
+def allowlist_from_config_dict(config):
     entries = []
     for entry in config.get('allowlist', []):
         match_text = entry.get('match_pattern')
@@ -298,22 +433,125 @@ def load_allowlist_from_config(config_path):
     return entries
 
 
+def load_security_rules_from_config(config_path):
+    with open(config_path, 'r', encoding='utf-8') as file:
+        config = json.load(file)
+    return rules_from_config_dict(config, source_label=config_path)
+
+
+def load_allowlist_from_config(config_path):
+    with open(config_path, 'r', encoding='utf-8') as file:
+        config = json.load(file)
+    return allowlist_from_config_dict(config)
+
+
+def _merge_named_rule_lists(base_rules, overlay_rules):
+    """Merge rule objects by name: union patterns/keywords, overlay tunes scalars."""
+    merged = {}
+    order = []
+    for rule in [*base_rules, *overlay_rules]:
+        name = rule.get('name')
+        if not name:
+            continue
+        if name not in merged:
+            merged[name] = copy.deepcopy(rule)
+            order.append(name)
+            continue
+        target = merged[name]
+        for list_key in ('patterns', 'keywords'):
+            incoming_items = rule.get(list_key)
+            if not incoming_items:
+                continue
+            existing_items = target.setdefault(list_key, [])
+            for item in incoming_items:
+                if item not in existing_items:
+                    existing_items.append(item)
+        for scalar_key in ('severity', 'message'):
+            value = rule.get(scalar_key)
+            if value:
+                target[scalar_key] = value
+    return [merged[name] for name in order]
+
+
+def _allowlist_dedup_key(entry):
+    return (
+        entry.get('name', ''),
+        entry.get('match_pattern', ''),
+        entry.get('path_pattern') or '',
+        tuple(sorted(entry.get('rules', []) or [])),
+    )
+
+
+def merge_security_configs(base_config, overlay_config):
+    """Layer private overlay on top of the versioned baseline without losing baseline rules."""
+    merged = dict(base_config)
+    merged['literal_rules'] = _merge_named_rule_lists(
+        base_config.get('literal_rules', []), overlay_config.get('literal_rules', [])
+    )
+    merged['regex_rules'] = _merge_named_rule_lists(
+        base_config.get('regex_rules', []), overlay_config.get('regex_rules', [])
+    )
+    merged['filename_rules'] = _merge_named_rule_lists(
+        base_config.get('filename_rules', []), overlay_config.get('filename_rules', [])
+    )
+
+    allowlist = []
+    seen_allowlist = set()
+    for entry in [*base_config.get('allowlist', []), *overlay_config.get('allowlist', [])]:
+        key = _allowlist_dedup_key(entry)
+        if key in seen_allowlist:
+            continue
+        seen_allowlist.add(key)
+        allowlist.append(entry)
+    merged['allowlist'] = allowlist
+
+    disabled_rules = set(overlay_config.get('disabled_rules', []) or [])
+    if disabled_rules:
+        for rule_key in ('literal_rules', 'regex_rules', 'filename_rules'):
+            merged[rule_key] = [
+                rule for rule in merged[rule_key] if rule.get('name') not in disabled_rules
+            ]
+    merged['disabled_rules'] = sorted(disabled_rules)
+    return merged
+
+
 def configure_security_rules(config_path=None, init_only=False):
     global SECURITY_RULES, SECURITY_ALLOWLIST, SECURITY_CONFIG_PATH
+    global SECURITY_BASELINE_CONFIG_PATH
 
     resolved_path = os.path.abspath(config_path) if config_path else default_security_config_path()
     created = ensure_security_config(resolved_path)
     SECURITY_CONFIG_PATH = resolved_path
     if created:
-        print(f'已创建默认安全扫描配置: {resolved_path}')
+        print(f'已创建私有安全扫描覆盖配置: {resolved_path}')
     else:
-        print(f'使用安全扫描配置: {resolved_path}')
+        print(f'使用私有安全扫描覆盖配置: {resolved_path}')
+
+    baseline_path = versioned_security_config_path()
+    if os.path.exists(baseline_path):
+        SECURITY_BASELINE_CONFIG_PATH = baseline_path
+        with open(baseline_path, 'r', encoding='utf-8') as file:
+            baseline_config = json.load(file)
+        baseline_label = baseline_path
+    else:
+        SECURITY_BASELINE_CONFIG_PATH = None
+        baseline_config = default_security_config()
+        baseline_label = 'built-in defaults'
 
     if init_only:
         return created
 
-    SECURITY_RULES = load_security_rules_from_config(resolved_path)
-    SECURITY_ALLOWLIST = load_allowlist_from_config(resolved_path)
+    if os.path.abspath(resolved_path) == os.path.abspath(baseline_path):
+        merged_config = baseline_config
+        print(f'安全扫描配置（直接使用基线，未叠加私有覆盖）: {baseline_label}')
+    else:
+        with open(resolved_path, 'r', encoding='utf-8') as file:
+            overlay_config = json.load(file)
+        merged_config = merge_security_configs(baseline_config, overlay_config)
+        print(f'已合并安全扫描基线: {baseline_label} + 私有覆盖: {resolved_path}')
+
+    SECURITY_RULES = rules_from_config_dict(merged_config, source_label=resolved_path)
+    SECURITY_ALLOWLIST = allowlist_from_config_dict(merged_config)
     return created
 
 
@@ -361,7 +599,8 @@ def collect_staged_files():
 
 
 def collect_worktree_changed_files():
-    result = run_git(['status', '--porcelain'], check=True)
+    # -uall: 展开全新的未跟踪目录，否则 `?? new-dir/` 会被 isfile 过滤导致整目录漏扫。
+    result = run_git(['status', '--porcelain', '-uall'], check=True)
     files = []
     for line in result.stdout.splitlines():
         if not line:
@@ -386,22 +625,62 @@ def collect_outgoing_files(remote_master_ref):
     return [normalize_git_path(line) for line in result.stdout.splitlines() if line.strip()]
 
 
-def unique_existing_text_files(paths):
+def unique_existing_files(paths):
     seen = set()
     selected = []
     for path in paths:
         if not path or path in seen:
             continue
         seen.add(path)
-        if is_text_candidate(path) and os.path.isfile(path):
+        if os.path.isfile(path):
             selected.append(path)
     return selected
+
+
+def unique_existing_text_files(paths):
+    return [path for path in unique_existing_files(paths) if is_text_candidate(path)]
+
+
+def is_sensitive_filename(path):
+    return any(
+        rule.scope == 'filename' and rule.pattern.search(path)
+        for rule in SECURITY_RULES
+    )
+
+
+def scan_filename(path, match_path=None):
+    """Check a path itself against filename-scope rules (covers binary key material)."""
+    target = match_path if match_path is not None else path
+    findings = []
+    for rule in SECURITY_RULES:
+        if rule.scope != 'filename':
+            continue
+        match = rule.pattern.search(target)
+        if match is None:
+            continue
+        matched_text = match.group(0).strip()
+        if len(matched_text) > 120:
+            matched_text = matched_text[:117] + '...'
+        finding = SecurityFinding(
+            severity=rule.severity,
+            rule=rule.name,
+            path=path,
+            line_number=0,
+            matched_text=matched_text or target,
+            message=rule.message,
+        )
+        if is_allowlisted(finding):
+            continue
+        findings.append(finding)
+    return findings
 
 
 def scan_text(path, text):
     findings = []
     for line_number, line in enumerate(text.splitlines(), start=1):
         for rule in SECURITY_RULES:
+            if rule.scope != 'content':
+                continue
             for match in rule.pattern.finditer(line):
                 matched_text = match.group(0).strip()
                 if len(matched_text) > 120:
@@ -464,7 +743,7 @@ def iter_git_blobs_for_ranges(ranges):
             type_result = run_git(['cat-file', '-t', object_id], check=True)
             if type_result.stdout.strip() != 'blob':
                 continue
-            if not is_text_candidate(path):
+            if not is_text_candidate(path) and not is_sensitive_filename(path):
                 continue
             yield object_id, path
 
@@ -551,6 +830,7 @@ def write_scan_log(mode, scanned_files, findings, result_label, errors=None):
         f'time: {display_timestamp}',
         f'repository: {os.getcwd()}',
         f'config: {SECURITY_CONFIG_PATH or "not configured"}',
+        f'baseline_config: {SECURITY_BASELINE_CONFIG_PATH or "built-in defaults"}',
         f'mode: {mode}',
         f'scanned_files: {len(scanned_files)}',
         f'findings: {len(findings)}',
@@ -625,36 +905,91 @@ def print_findings(mode, findings, log_path, errors=None):
     print('\n请删除或泛化上述内容后重新运行同步脚本。')
 
 
+def parse_gitleaks_report(report_path):
+    with open(report_path, 'r', encoding='utf-8') as file:
+        reports = json.load(file)
+    findings = []
+    for report in reports or []:
+        rule_id = report.get('RuleID') or report.get('Rule') or 'gitleaks'
+        secret = report.get('Secret') or report.get('Description') or 'gitleaks finding'
+        findings.append(
+            SecurityFinding(
+                severity='HIGH',
+                rule=f'gitleaks:{rule_id}',
+                path=report.get('File') or '.',
+                line_number=int(report.get('StartLine') or 0),
+                matched_text=str(secret).strip()[:120] or 'gitleaks finding',
+                message=(report.get('Description') or 'gitleaks 检测到疑似密钥，请删除。')[:200],
+            )
+        )
+    return findings
+
+
 def run_optional_gitleaks(mode, files):
     if shutil_which('gitleaks') is None:
         print('gitleaks 未安装：跳过可选增强扫描。')
         return []
 
-    command = ['gitleaks', 'detect', '--no-banner', '--redact', '--exit-code', '1']
-    result = subprocess.run(command, capture_output=True, text=True)
-    if result.returncode == 0:
-        print('gitleaks 增强扫描通过。')
-        return []
-    if result.returncode == 1:
+    report_dir = tempfile.mkdtemp(prefix='mynote-gitleaks-')
+    report_path = os.path.join(report_dir, 'report.json')
+    command = [
+        'gitleaks',
+        'detect',
+        '--no-banner',
+        '--redact',
+        '--exit-code',
+        '1',
+        '--report-format',
+        'json',
+        '--report-path',
+        report_path,
+    ]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True)
+        if result.returncode == 0:
+            print('gitleaks 增强扫描通过。')
+            return []
+        if result.returncode == 1:
+            findings = []
+            try:
+                findings = parse_gitleaks_report(report_path)
+            except (OSError, json.JSONDecodeError, ValueError, TypeError) as error:
+                print(f'警告: 解析 gitleaks JSON 报告失败，回退为汇总命中: {error}', file=sys.stderr)
+            if findings:
+                return findings
+            return [
+                SecurityFinding(
+                    severity='HIGH',
+                    rule='gitleaks',
+                    path='.',
+                    line_number=0,
+                    matched_text='gitleaks finding',
+                    message=(result.stdout or result.stderr or 'gitleaks detect reported leaks').strip()[:200],
+                )
+            ]
+        # gitleaks 已安装但执行异常：fail-closed，避免增强扫描静默失效。
         return [
             SecurityFinding(
                 severity='HIGH',
-                rule='gitleaks',
+                rule='gitleaks-execution-error',
                 path='.',
                 line_number=0,
-                matched_text='gitleaks finding',
-                message=(result.stdout or result.stderr or 'gitleaks detect reported leaks').strip()[:120],
+                matched_text='gitleaks execution failed',
+                message=(result.stderr or result.stdout or f'exit code {result.returncode}').strip()[:200],
             )
         ]
-    print(f'gitleaks 执行失败，按可选增强跳过: {(result.stderr or result.stdout).strip()}')
-    return []
+    finally:
+        shutil.rmtree(report_dir, ignore_errors=True)
 
 
 def run_security_scan(mode, files):
-    scanned_files = unique_existing_text_files(files)
+    existing_files = unique_existing_files(files)
+    scanned_files = [path for path in existing_files if is_text_candidate(path)]
     findings = []
     errors = []
     try:
+        for path in existing_files:
+            findings.extend(scan_filename(path))
         for path in scanned_files:
             findings.extend(scan_file(path))
         findings.extend(run_optional_gitleaks(mode, scanned_files))
@@ -683,11 +1018,12 @@ def run_security_scan_for_git_objects(mode, ranges):
     errors = []
     try:
         for object_id, path in iter_git_blobs_for_ranges(ranges):
+            scanned_path = f'{path}@{object_id[:12]}'
+            scanned_files.append(scanned_path)
+            findings.extend(scan_filename(scanned_path, match_path=path))
             text = git_object_text(object_id)
             if text is None:
                 continue
-            scanned_path = f'{path}@{object_id[:12]}'
-            scanned_files.append(scanned_path)
             findings.extend(scan_text(scanned_path, text))
         findings.extend(run_optional_gitleaks(mode, scanned_files))
     except SecurityScanError as error:
@@ -704,6 +1040,76 @@ def run_security_scan_for_git_objects(mode, ranges):
         print_findings(mode, findings, log_path, errors=errors)
         return False
     print(f'安全扫描通过：mode={mode}, scanned_git_blobs={len(scanned_files)}, log={log_path}')
+    return True
+
+
+def collect_staged_index_entries():
+    """Return {path: (mode, object_id)} for stage-0 entries via `git ls-files --stage -z`."""
+    result = run_git(['ls-files', '--stage', '-z'], check=True)
+    entries = {}
+    for record in result.stdout.split('\0'):
+        if not record:
+            continue
+        metadata, path = record.split('\t', 1)
+        mode, object_id, stage = metadata.split()
+        if stage != '0':
+            continue
+        entries[path] = (mode, object_id)
+    return entries
+
+
+def run_security_scan_for_staged(mode, staged_files):
+    """Scan the exact blobs in the git index (what commit will record), not worktree files."""
+    scanned_files = []
+    skipped_gitlinks = []
+    findings = []
+    errors = []
+    try:
+        index_entries = collect_staged_index_entries()
+        for path in staged_files:
+            entry = index_entries.get(path)
+            if entry is None:
+                # 已删除或只存在于冲突 stage 的路径不会有 stage-0 条目；ACMR 列表正常不含它们。
+                continue
+            entry_mode, object_id = entry
+            if entry_mode == '160000':
+                # submodule gitlink 是 commit 指针对象，不是文本 blob；
+                # 子模块内容由对应子库自己的扫描/提交流程负责。
+                skipped_gitlinks.append(path)
+                continue
+            scanned_files.append(path)
+            findings.extend(scan_filename(path))
+            try:
+                text = git_object_text(object_id)
+            except SecurityScanError as error:
+                errors.append(str(error))
+                continue
+            if text is None:
+                continue
+            findings.extend(scan_text(path, text))
+        if skipped_gitlinks:
+            print(
+                f'跳过 {len(skipped_gitlinks)} 个 submodule 指针（gitlink），'
+                f'其内容在对应子库流程中扫描: {", ".join(skipped_gitlinks)}'
+            )
+        findings.extend(run_optional_gitleaks(mode, scanned_files))
+    except SecurityScanError as error:
+        errors.append(str(error))
+
+    result_label = 'BLOCKED' if findings or errors else 'PASS'
+    try:
+        log_path = write_scan_log(mode, scanned_files, findings, result_label, errors=errors)
+    except SecurityScanError as error:
+        errors.append(str(error))
+        print_findings(mode, findings, None, errors=errors)
+        return False
+    if findings or errors:
+        print_findings(mode, findings, log_path, errors=errors)
+        return False
+    print(
+        f'安全扫描通过：mode={mode}, staged_files={len(scanned_files)}, '
+        f'skipped_gitlinks={len(skipped_gitlinks)}, log={log_path}'
+    )
     return True
 
 
@@ -734,16 +1140,31 @@ def outgoing_files_for_all_remotes():
     return files
 
 
+def push_branch_to_remote(remote, remote_branch):
+    """Push one ref; stream git output and return False on rejection instead of raising."""
+    print(f'推送到 remote: {remote}')
+    try:
+        subprocess.run(['git', 'push', remote, remote_branch], check=True)
+        return True
+    except subprocess.CalledProcessError as error:
+        print(
+            f'推送到 remote {remote} 失败（git push exit={error.returncode}）。'
+            '本地提交已保留；请按上方远端提示处理（例如密钥拦截），之后可单独重跑 git push。',
+            file=sys.stderr,
+        )
+        return False
+
+
 # 处理本地有修改的情况
 def handle_local_changes(remote_branch='HEAD:master', scan_only=False):
     if scan_only:
         files_to_scan = collect_worktree_changed_files() + outgoing_files_for_all_remotes()
         return run_security_scan('incremental-scan-only', files_to_scan)
 
-    # 使用 git add 添加更改，随后扫描 staged 内容。
+    # 使用 git add 添加更改，随后直接扫描 index 中的暂存 blob（即提交将记录的内容）。
     subprocess.run(['git', 'add', '.'])
     staged_files = collect_staged_files()
-    if not run_security_scan('incremental-staged', staged_files):
+    if not run_security_scan_for_staged('incremental-staged', staged_files):
         return False
 
     # 展示 git status
@@ -754,11 +1175,12 @@ def handle_local_changes(remote_branch='HEAD:master', scan_only=False):
     # 执行 git commit
     subprocess.run(['git', 'commit', '-m', commit_message], check=True)
 
-    # 对每个remote执行push操作
+    # 对每个remote执行push操作；单个远端被拒（如密钥推送保护）不影响其他远端，也不抛 traceback。
+    all_pushed = True
     for remote in get_remotes():
-        print(f'推送到 remote: {remote}')
-        subprocess.run(['git', 'push', remote, remote_branch], check=True)
-    return True
+        if not push_branch_to_remote(remote, remote_branch):
+            all_pushed = False
+    return all_pushed
 
 
 # 处理本地无修改但commit更多的情况
@@ -785,7 +1207,8 @@ def handle_local_commits(remote_branch='HEAD:master', scan_only=False):
                     ok = False
                     continue
                 print(f'本地比 remote {remote}/master 领先 {ahead_count} 个提交，执行推送...')
-                subprocess.run(['git', 'push', remote, remote_branch], check=True)
+                if not push_branch_to_remote(remote, remote_branch):
+                    ok = False
         else:
             files_to_scan = collect_full_scan_files()
             if not run_security_scan(f'incremental-new-remote:{remote}', files_to_scan):
@@ -793,7 +1216,8 @@ def handle_local_commits(remote_branch='HEAD:master', scan_only=False):
                 continue
             # 远程不存在master分支，执行推送以创建
             print(f'Remote {remote} 不存在 master 分支，执行推送以创建...')
-            subprocess.run(['git', 'push', remote, remote_branch], check=True)
+            if not push_branch_to_remote(remote, remote_branch):
+                ok = False
     return ok
 
 
@@ -852,6 +1276,11 @@ def parse_args(argv=None):
         help='只进行增量扫描，不提交、不推送。',
     )
     parser.add_argument(
+        '--staged-scan',
+        action='store_true',
+        help='只扫描当前仓库 git index 中的暂存 blob（供 pre-commit hook 使用），不提交、不推送。',
+    )
+    parser.add_argument(
         '--subfolder',
         action='append',
         help='只处理指定子目录；可重复传入。传空字符串可表示 MyNote 根目录。',
@@ -885,6 +1314,12 @@ def main(argv=None):
     if args.init_security_config:
         print('安全扫描配置初始化完成：未执行扫描、git add / commit / push。')
         return 0
+
+    if args.staged_scan:
+        staged_files = collect_staged_files()
+        ok = run_security_scan_for_staged('staged-pre-commit', staged_files)
+        print('暂存区扫描完成：未执行 git commit / push。')
+        return 0 if ok else 1
 
     all_ok = True
     for subfolder in selected_subfolders(args):

@@ -45,11 +45,15 @@ python3 mynote.py sync --scan-only --subfolder <submodule>
 python3 mynote.py sync --full-scan --subfolder <submodule>
 ```
 
-- The versioned baseline scanner config is `scripts/note_security_scan_config.json`.
-- The local private override is `.git/info/note_security_scan_config.json`; it may include machine- or user-specific deny rules and should not be committed.
-- When the scanner flags local absolute paths or private/internal terms, prefer replacing them with verified public upstream URLs. If no public URL is available, use repository-relative paths or generic placeholders.
+- The versioned baseline scanner config is `scripts/note_security_scan_config.json`; keep `default_security_config()` in `scripts/git_operations.py` semantically in sync with it (the parity test enforces rule/pattern equality).
+- At runtime the scanner always loads the versioned baseline first, then merges the private overlay `.git/info/note_security_scan_config.json` on top (union of rules/patterns, deduped allowlist, optional `disabled_rules`). The private file is an overlay, not a full copy; it may contain machine- or user-specific deny rules (such as internal markers) and is never committed.
+- Coverage includes credential assignments, URL-embedded userinfo, Bearer/standalone JWTs, GitHub/cloud/Slack/Google/GitLab/npm/Stripe/SendGrid/Telegram/OpenAI tokens, signed webhook URLs, private keys, private IPv4/IPv6 ranges, local POSIX/Windows user paths, emails, and sensitive file names (`.pem/.key/.p12/.jks/id_rsa/.env`, etc.). File-name rules run on non-text candidates too, so binary key material is not silently skipped.
+- `--scan-only` expands untracked directories (`status -uall`); the commit/sync path scans staged git blobs via `--staged-scan`, which is also the pre-commit hook mode. An opt-in hook source lives at `scripts/githooks/pre-commit`; symlink it into each repo's `git rev-parse --git-path hooks` directory (remember a configured `core.hooksPath` overrides `.git/hooks`).
+- gitleaks is optional; when its binary is present but exits unexpectedly, the scan fails closed instead of silently skipping.
+- When the scanner flags local absolute paths or private/internal terms, prefer replacing them with verified public upstream URLs. If no public URL is available, use repository-relative paths or generic placeholders (for example `Users/<你的用户名>`, `/home/username`).
 - Standard Linux example paths such as `/mnt/...` and `/tmp/...` are legitimate examples and should not be treated as leaks by default.
 - `.gitmodules` SSH remotes using the `git at host` form are valid repository configuration; prefer allowlisting over rewriting them.
+- The scanner's own rule/message text can self-match; prefer wording signatures so they do not literally contain private markers, and keep narrow self-exemption allowlists path-scoped to `scripts/`.
 
 ## Common Commands
 

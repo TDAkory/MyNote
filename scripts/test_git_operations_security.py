@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import tempfile
@@ -366,6 +367,272 @@ class GitOperationsSecurityTest(unittest.TestCase):
         self.assertIn("[ERROR] scan-error", output.getvalue())
         self.assertIn("日志文件: 未写入", output.getvalue())
         self.assertNotIn("Traceback", output.getvalue())
+
+    def test_merge_security_config_layers_baseline_and_overlay(self):
+        base = self.go.default_security_config()
+        overlay = {
+            "literal_rules": [
+                {
+                    "name": "unit-private-marker",
+                    "severity": "HIGH",
+                    "keywords": ["ZZ-UNIT-PRIVATE-MARKER"],
+                }
+            ],
+            "regex_rules": [
+                {
+                    "name": "github-token",
+                    "severity": "HIGH",
+                    "patterns": [r"\bghzz_[A-Za-z0-9]{20,}\b"],
+                }
+            ],
+            "allowlist": [
+                {
+                    "name": "gitmodules-ssh-url",
+                    "rules": ["email-address"],
+                    "path_pattern": r"(^|/)\.gitmodules$",
+                    "match_pattern": r"^git@[A-Za-z0-9.-]+(?::|$)",
+                }
+            ],
+            "disabled_rules": ["email-address"],
+        }
+
+        merged = self.go.merge_security_configs(base, overlay)
+        names = {rule["name"] for rule in merged["regex_rules"]}
+        self.assertIn("github-token", names)
+        self.assertIn("standalone-jwt", names)  # baseline-only rule survives
+        github_rule = next(rule for rule in merged["regex_rules"] if rule["name"] == "github-token")
+        self.assertTrue(any("ghzz_" in pattern for pattern in github_rule["patterns"]))
+        self.assertTrue(any("gh[pousr]" in pattern for pattern in github_rule["patterns"]))
+        self.assertIn("unit-private-marker", {rule["name"] for rule in merged["literal_rules"]})
+        # Identical allowlist entry is deduped.
+        gitmodules_entries = [e for e in merged["allowlist"] if e["name"] == "gitmodules-ssh-url"]
+        self.assertEqual(1, len(gitmodules_entries))
+        # Disabled rule removed from every rule family.
+        self.assertNotIn("email-address", {rule["name"] for rule in merged["regex_rules"]})
+
+    def test_configure_security_rules_loads_merged_baseline_and_private_overlay(self):
+        overlay = Path(self.temp_dir_name()) / "private-overlay.json"
+        overlay.write_text(
+            '{"literal_rules": [{"name": "unit-overlay", "keywords": ["ZZOVERLAY"]}]}',
+            encoding="utf-8",
+        )
+        try:
+            created = self.go.configure_security_rules(str(overlay))
+            self.assertFalse(created)
+            names = {rule.name for rule in self.go.SECURITY_RULES}
+            self.assertIn("unit-overlay", names)
+            self.assertIn("github-token", names)  # versioned baseline still loaded
+            self.assertIn("sensitive-key-file", names)  # filename rules loaded
+        finally:
+            self.go.SECURITY_RULES = self.go.load_security_rules_from_config(
+                str(ROOT / "note_security_scan_config.json")
+            )
+            self.go.SECURITY_ALLOWLIST = self.go.load_allowlist_from_config(
+                str(ROOT / "note_security_scan_config.json")
+            )
+
+    def temp_dir_name(self):
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        return temp_dir.name
+
+    def test_stricter_rules_detect_new_token_families_and_paths(self):
+        samples = {
+            "url-embedded-credential": (
+                'clone = "https://ci-bot:9f8e7d6c5b4a39281706f5e4d3c2b1a0@git.internal.test/repo.git"'
+            ),
+            "standalone-jwt": (
+                "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+                "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ."
+                "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+            ),
+            # 拼接构造，避免源码/提交中出现完整的高保真 token 字面量而触发远端 push protection。
+            "known-api-token": "slack = " + "xox" + "b-123456789012-1234567890123-AbCdEfGhIjKlMnOpQrStUvWx",
+            "webhook-secret-url": (
+                "hook = https://open.feishu.cn/open-apis/bot/v2/hook/"
+                "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+            ),
+            "windows-local-path": r"key at C:\Users\zhaojieyi\.ssh\id_rsa please rotate",
+            "private-ip-address": "ipv6 = fdbd:dc11:1:1004::25 reachable",
+        }
+        for expected_rule, text in samples.items():
+            with self.subTest(rule=expected_rule):
+                rules = {finding.rule for finding in self.go.scan_text("note.md", text)}
+                self.assertIn(expected_rule, rules)
+
+    def test_placeholder_home_paths_are_allowlisted_but_real_ones_block(self):
+        placeholder = r"see C:\Users\你的用户名\.ssh\id_ed25519.pub and /home/username/.bashrc"
+        self.assertEqual([], self.go.scan_text("guide.md", placeholder))
+
+        real = r"leak C:\Users\zhaojieyi\.ssh\id_rsa"
+        rules = {f.rule for f in self.go.scan_text("note.md", real)}
+        self.assertIn("windows-local-path", rules)
+
+    def test_filename_rules_flag_key_material_and_dotenv(self):
+        self.assertEqual(
+            ["sensitive-key-file"],
+            [f.rule for f in self.go.scan_filename("certs/server.p12")],
+        )
+        self.assertEqual(
+            ["sensitive-key-file"],
+            [f.rule for f in self.go.scan_filename("keys/id_ed25519")],
+        )
+        self.assertEqual(["dotenv-file"], [f.rule for f in self.go.scan_filename(".env")])
+        # Public keys and .env.example templates are not flagged.
+        self.assertEqual([], self.go.scan_filename("keys/id_ed25519.pub"))
+        self.assertEqual([], self.go.scan_filename(".env.example"))
+
+    def test_collect_worktree_changed_files_expands_untracked_directory(self):
+        temp_dir, repo = self.init_repo()
+        self.addCleanup(temp_dir.cleanup)
+        (repo / "newdir").mkdir()
+        (repo / "newdir" / "note.md").write_text("content\n", encoding="utf-8")
+
+        cwd = os.getcwd()
+        os.chdir(repo)
+        try:
+            files = self.go.collect_worktree_changed_files()
+        finally:
+            os.chdir(cwd)
+
+        self.assertTrue(any(p.endswith("newdir/note.md") for p in files), files)
+
+    def test_staged_scan_reads_index_blob_instead_of_clean_worktree(self):
+        temp_dir, repo = self.init_repo()
+        self.addCleanup(temp_dir.cleanup)
+        note = repo / "note.md"
+        note.write_text("base\n", encoding="utf-8")
+        self.run_git(repo, "add", "note.md")
+        self.run_git(repo, "commit", "-qm", "base")
+
+        # Stage a leak, then clean the worktree: index still contains the secret.
+        note.write_text("password = staged-secret-value\n", encoding="utf-8")
+        self.run_git(repo, "add", "note.md")
+        note.write_text("clean worktree content\n", encoding="utf-8")
+
+        log_temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(log_temp_dir.cleanup)
+        with (
+            mock.patch.object(self.go, "run_optional_gitleaks", return_value=[]),
+            mock.patch.object(
+                self.go,
+                "scan_log_directory",
+                return_value=log_temp_dir.name,
+                create=True,
+            ),
+        ):
+            cwd = os.getcwd()
+            os.chdir(repo)
+            try:
+                ok = self.go.run_security_scan_for_staged("staged-pre-commit", ["note.md"])
+            finally:
+                os.chdir(cwd)
+
+        self.assertFalse(ok)
+
+    def test_staged_scan_skips_submodule_gitlink_instead_of_erroring(self):
+        temp_dir, repo = self.init_repo()
+        self.addCleanup(temp_dir.cleanup)
+        note = repo / "note.md"
+        note.write_text("base\n", encoding="utf-8")
+        self.run_git(repo, "add", "note.md")
+        self.run_git(repo, "commit", "-qm", "base")
+        head = self.run_git(repo, "rev-parse", "HEAD").stdout.strip()
+        # 等价于 `git add` 一个 submodule 后 index 中的 mode 160000 gitlink。
+        self.run_git(
+            repo, "update-index", "--add", "--cacheinfo", "160000", head, "VendorSub"
+        )
+
+        log_temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(log_temp_dir.cleanup)
+        with (
+            mock.patch.object(self.go, "run_optional_gitleaks", return_value=[]),
+            mock.patch.object(
+                self.go,
+                "scan_log_directory",
+                return_value=log_temp_dir.name,
+                create=True,
+            ),
+        ):
+            cwd = os.getcwd()
+            os.chdir(repo)
+            try:
+                entries = self.go.collect_staged_index_entries()
+                self.assertEqual("160000", entries["VendorSub"][0])
+                ok = self.go.run_security_scan_for_staged("staged-pre-commit", ["VendorSub"])
+            finally:
+                os.chdir(cwd)
+
+        self.assertTrue(ok)
+        log_names = list(Path(log_temp_dir.name).glob("*.log"))
+        self.assertTrue(log_names)
+        self.assertTrue(any("staged-pre-commit" in name.name for name in log_names))
+        self.assertFalse(any("160000" in name.name for name in log_names))
+
+    def test_parse_gitleaks_report_maps_findings(self):
+        report = Path(self.temp_dir_name()) / "gitleaks.json"
+        report.write_text(
+            '[{"RuleID": "generic-api-key", "File": "a/b.md", "StartLine": 12, '
+            '"Secret": "redacted", "Description": "detected api key"}]',
+            encoding="utf-8",
+        )
+        findings = self.go.parse_gitleaks_report(str(report))
+        self.assertEqual(1, len(findings))
+        self.assertEqual("gitleaks:generic-api-key", findings[0].rule)
+        self.assertEqual("a/b.md", findings[0].path)
+        self.assertEqual(12, findings[0].line_number)
+
+    @staticmethod
+    def normalize_config_pattern(pattern):
+        # Python single-quoted raw literals escape apostrophes as \'; JSON strings do not.
+        return pattern.replace("\\'", "'").replace('\\"', '"')
+
+    def test_versioned_config_and_builtin_defaults_stay_in_sync(self):
+        versioned = json.loads((ROOT / "note_security_scan_config.json").read_text(encoding="utf-8"))
+        builtin = self.go.default_security_config()
+        for key in ("literal_rules", "regex_rules", "filename_rules"):
+            versioned_map = {rule["name"]: rule.get("patterns", rule.get("keywords", [])) for rule in versioned[key]}
+            builtin_map = {rule["name"]: rule.get("patterns", rule.get("keywords", [])) for rule in builtin[key]}
+            self.assertEqual(set(versioned_map), set(builtin_map), f"rule name drift in {key}")
+            for name in versioned_map:
+                self.assertEqual(
+                    sorted(self.normalize_config_pattern(p) for p in versioned_map[name]),
+                    sorted(self.normalize_config_pattern(p) for p in builtin_map[name]),
+                    f"pattern drift for {key}/{name}",
+                )
+        versioned_allow = {
+            entry["name"]: (
+                self.normalize_config_pattern(entry.get("match_pattern", "")),
+                entry.get("path_pattern"),
+                tuple(sorted(entry.get("rules", []) or [])),
+            )
+            for entry in versioned["allowlist"]
+        }
+        builtin_allow = {
+            entry["name"]: (
+                self.normalize_config_pattern(entry.get("match_pattern", "")),
+                entry.get("path_pattern"),
+                tuple(sorted(entry.get("rules", []) or [])),
+            )
+            for entry in builtin["allowlist"]
+        }
+        self.assertEqual(versioned_allow, builtin_allow)
+
+    def test_staged_scan_cli_flag_parses(self):
+        args = self.go.parse_args(["--staged-scan"])
+        self.assertTrue(args.staged_scan)
+
+    def test_push_branch_to_remote_reports_rejection_without_raising(self):
+        error = self.go.subprocess.CalledProcessError(1, ["git", "push", "outer", "HEAD:master"])
+        with mock.patch.object(self.go.subprocess, "run", side_effect=error):
+            ok = self.go.push_branch_to_remote("outer", "HEAD:master")
+        self.assertFalse(ok)
+
+    def test_push_branch_to_remote_success_returns_true(self):
+        with mock.patch.object(self.go.subprocess, "run") as run_mock:
+            ok = self.go.push_branch_to_remote("inner", "HEAD:master")
+        self.assertTrue(ok)
+        run_mock.assert_called_once()
 
 
 if __name__ == "__main__":

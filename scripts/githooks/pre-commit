@@ -1,0 +1,29 @@
+#!/bin/sh
+# MyNote 安全扫描 pre-commit hook（opt-in，不会被 mynote.py 自动安装）。
+#
+# 安装到当前仓库的 hooks 目录：
+#   ln -sf "$(git rev-parse --show-toplevel)/scripts/githooks/pre-commit" \
+#          "$(git rev-parse --git-path hooks)/pre-commit"
+#
+# 一次性安装到根仓库与所有 submodule：
+#   root="$(pwd)"; \
+#   ln -sf "$root/scripts/githooks/pre-commit" "$(git rev-parse --git-path hooks)/pre-commit"; \
+#   git submodule foreach "ln -sf '$root/scripts/githooks/pre-commit' \"\$(git rev-parse --git-path hooks)/pre-commit\""
+#
+# 注意：若配置了 core.hooksPath，git 只执行该目录下的 hook，需把本脚本链接/复制到那里。
+# hook 只扫描 index 中的暂存 blob（即提交真正记录的内容），不执行 add/commit/push。
+
+set -eu
+
+repo_root=$(git rev-parse --show-toplevel)
+root="$repo_root"
+while [ "$root" != "/" ] && [ ! -f "$root/mynote.py" ]; do
+  root=$(dirname "$root")
+done
+
+if [ ! -f "$root/mynote.py" ]; then
+  echo "pre-commit: 向上未找到 mynote.py，跳过 MyNote 安全扫描" >&2
+  exit 0
+fi
+
+exec python3 "$root/mynote.py" sync --staged-scan
